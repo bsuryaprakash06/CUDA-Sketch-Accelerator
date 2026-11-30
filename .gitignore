@@ -1,27 +1,36 @@
 # Build directories
 build/
+build*/
 bin/
 lib/
 out/
 .cmake/
+*.exe
+*.out
 
-# Visual Studio
+# Visual Studio / IDEs
 .vs/
+.vscode/
+.idea/
 *.sln
 *.vcxproj
 *.vcxproj.user
 *.vcxproj.filters
 
-# Output images and data
+# Output images and benchmark data
 output/
 results/
+images/
 *.csv
 
-# Python environments
+# Python environments and test cache
 .venv/
 venv/
+env/
 __pycache__/
 *.pyc
+.pytest_cache/
+.coverage
 
 # OS generated files
 .DS_Store
