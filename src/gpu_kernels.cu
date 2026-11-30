@@ -4,6 +4,11 @@
 
 #define BLOCK_SIZE 16
 
+static inline dim3 computeGrid2D(int width, int height) {
+    return dim3((width + BLOCK_SIZE - 1) / BLOCK_SIZE,
+                (height + BLOCK_SIZE - 1) / BLOCK_SIZE);
+}
+
 // Helper clamp function for device
 __device__ unsigned char clamp_pixel(int value) {
     if (value < 0) return 0;
@@ -19,32 +24,37 @@ __global__ void rgbToGrayscaleKernel(const unsigned char* input, unsigned char* 
     int y = blockIdx.y * blockDim.y + threadIdx.y;
 
     if (x < width && y < height) {
-        int index = (y * width + x) * channels;
         int outIndex = y * width + x;
-        // OpenCV uses BGR format
+        int index = outIndex * channels;
+        if (channels < 3) {
+            output[outIndex] = input[index];
+            return;
+        }
+        // OpenCV uses BGR channel ordering
         unsigned char b = input[index];
         unsigned char g = input[index + 1];
         unsigned char r = input[index + 2];
-        
+
         output[outIndex] = (unsigned char)(0.299f * r + 0.587f * g + 0.114f * b);
     }
 }
 
 void launchRgbToGrayscale(const unsigned char* d_input, unsigned char* d_output, int width, int height, int channels) {
     dim3 block(BLOCK_SIZE, BLOCK_SIZE);
-    dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
+    dim3 grid = computeGrid2D(width, height);
     rgbToGrayscaleKernel<<<grid, block>>>(d_input, d_output, width, height, channels);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // ---------------------------------------------------------
-// Gaussian Blur (simplified 5x5)
+// Gaussian Blur (5x5 constant-memory kernel)
 // ---------------------------------------------------------
 __constant__ float d_gaussianKernel[25] = {
-    1/273.0f, 4/273.0f, 7/273.0f, 4/273.0f, 1/273.0f,
+    1/273.0f,  4/273.0f,  7/273.0f,  4/273.0f, 1/273.0f,
     4/273.0f, 16/273.0f, 26/273.0f, 16/273.0f, 4/273.0f,
     7/273.0f, 26/273.0f, 41/273.0f, 26/273.0f, 7/273.0f,
     4/273.0f, 16/273.0f, 26/273.0f, 16/273.0f, 4/273.0f,
-    1/273.0f, 4/273.0f, 7/273.0f, 4/273.0f, 1/273.0f
+    1/273.0f,  4/273.0f,  7/273.0f,  4/273.0f, 1/273.0f
 };
 
 __global__ void gaussianBlurKernel(const unsigned char* input, unsigned char* output, int width, int height) {
@@ -69,8 +79,9 @@ __global__ void gaussianBlurKernel(const unsigned char* input, unsigned char* ou
 
 void launchGaussianBlur(const unsigned char* d_input, unsigned char* d_output, int width, int height) {
     dim3 block(BLOCK_SIZE, BLOCK_SIZE);
-    dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
+    dim3 grid = computeGrid2D(width, height);
     gaussianBlurKernel<<<grid, block>>>(d_input, d_output, width, height);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // ---------------------------------------------------------
@@ -97,8 +108,9 @@ __global__ void sobelEdgeDetectionKernel(const unsigned char* input, unsigned ch
 
 void launchSobelEdgeDetection(const unsigned char* d_input, unsigned char* d_output, int width, int height) {
     dim3 block(BLOCK_SIZE, BLOCK_SIZE);
-    dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
+    dim3 grid = computeGrid2D(width, height);
     sobelEdgeDetectionKernel<<<grid, block>>>(d_input, d_output, width, height);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // ---------------------------------------------------------
@@ -128,8 +140,9 @@ __global__ void sharpenKernel(const unsigned char* input, unsigned char* output,
 
 void launchSharpen(const unsigned char* d_input, unsigned char* d_output, int width, int height, int channels) {
     dim3 block(BLOCK_SIZE, BLOCK_SIZE);
-    dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
+    dim3 grid = computeGrid2D(width, height);
     sharpenKernel<<<grid, block>>>(d_input, d_output, width, height, channels);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // ---------------------------------------------------------
@@ -149,8 +162,9 @@ __global__ void imageNegativeKernel(const unsigned char* input, unsigned char* o
 
 void launchImageNegative(const unsigned char* d_input, unsigned char* d_output, int width, int height, int channels) {
     dim3 block(BLOCK_SIZE, BLOCK_SIZE);
-    dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
+    dim3 grid = computeGrid2D(width, height);
     imageNegativeKernel<<<grid, block>>>(d_input, d_output, width, height, channels);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // ---------------------------------------------------------
@@ -171,6 +185,7 @@ __global__ void contrastEnhancementKernel(const unsigned char* input, unsigned c
 
 void launchContrastEnhancement(const unsigned char* d_input, unsigned char* d_output, int width, int height, int channels, float alpha, int beta) {
     dim3 block(BLOCK_SIZE, BLOCK_SIZE);
-    dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
+    dim3 grid = computeGrid2D(width, height);
     contrastEnhancementKernel<<<grid, block>>>(d_input, d_output, width, height, channels, alpha, beta);
+    CUDA_CHECK(cudaGetLastError());
 }
