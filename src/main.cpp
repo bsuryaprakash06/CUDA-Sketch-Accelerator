@@ -1,12 +1,16 @@
+#include <chrono>
+#include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <string>
-#include <chrono>
 #include <opencv2/opencv.hpp>
 #include <cuda_runtime.h>
 
 #include "cpu_processing.h"
 #include "gpu_kernels.cuh"
 #include "utils.h"
+
+namespace fs = std::filesystem;
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -21,10 +25,14 @@ int main(int argc, char** argv) {
         return -1;
     }
 
+    fs::create_directories("output");
+    fs::create_directories("results");
+
     int width = inputImage.cols;
     int height = inputImage.rows;
     int channels = inputImage.channels();
-    size_t imgSize = width * height * channels;
+    size_t graySize = static_cast<size_t>(width) * height;
+    size_t imgSize = graySize * channels;
 
     std::cout << "Loaded image: " << imagePath << " (" << width << "x" << height << ")" << std::endl;
 
@@ -43,27 +51,28 @@ int main(int argc, char** argv) {
     // -------------------------------------------------------------
     // CUDA Pinned Memory Allocation
     // -------------------------------------------------------------
-    unsigned char* h_inputPinned;
-    cudaMallocHost((void**)&h_inputPinned, imgSize);
+    unsigned char* h_inputPinned = nullptr;
+    CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&h_inputPinned), imgSize));
     std::memcpy(h_inputPinned, inputImage.data, imgSize);
 
-    // Device allocations
-    unsigned char *d_input, *d_output1, *d_output3;
-    cudaMalloc(&d_input, imgSize);
-    cudaMalloc(&d_output1, width * height); // 1 channel
-    cudaMalloc(&d_output3, imgSize);        // 3 channels
+    // Device allocations (separate buffers prevent in-place kernel race conditions)
+    unsigned char *d_input = nullptr, *d_gray = nullptr, *d_grayOut = nullptr, *d_output3 = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_input, imgSize));
+    CUDA_CHECK(cudaMalloc(&d_gray, graySize));
+    CUDA_CHECK(cudaMalloc(&d_grayOut, graySize));
+    CUDA_CHECK(cudaMalloc(&d_output3, imgSize));
 
     cudaEvent_t start, stop;
-    cudaEventCreate(&start);
-    cudaEventCreate(&stop);
+    CUDA_CHECK(cudaEventCreate(&start));
+    CUDA_CHECK(cudaEventCreate(&stop));
     float gpuTimeMs = 0.0f;
 
     // Data Transfer (Host to Device)
-    cudaEventRecord(start);
-    cudaMemcpy(d_input, h_inputPinned, imgSize, cudaMemcpyHostToDevice);
-    cudaEventRecord(stop);
-    cudaEventSynchronize(stop);
-    cudaEventElapsedTime(&gpuTimeMs, start, stop);
+    CUDA_CHECK(cudaEventRecord(start));
+    CUDA_CHECK(cudaMemcpy(d_input, h_inputPinned, imgSize, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaEventRecord(stop));
+    CUDA_CHECK(cudaEventSynchronize(stop));
+    CUDA_CHECK(cudaEventElapsedTime(&gpuTimeMs, start, stop));
     logger.addRecord("H2D_Transfer", width, height, 0.0f, gpuTimeMs);
 
     auto measureCpu = [](auto func, float& cpuTime) {
@@ -73,96 +82,96 @@ int main(int argc, char** argv) {
         cpuTime = std::chrono::duration<float, std::milli>(t2 - t1).count();
     };
 
-    float cpuMs = 0;
+    float cpuMs = 0.0f;
 
     // --- 1. Grayscale ---
     measureCpu([&]() { CpuImageProcessor::rgbToGrayscale(inputImage, cpuGray); }, cpuMs);
-    cudaEventRecord(start);
-    launchRgbToGrayscale(d_input, d_output1, width, height, channels);
-    cudaEventRecord(stop);
-    cudaEventSynchronize(stop);
-    cudaEventElapsedTime(&gpuTimeMs, start, stop);
-    cudaMemcpy(gpuGray.data, d_output1, width * height, cudaMemcpyDeviceToHost);
+    CUDA_CHECK(cudaEventRecord(start));
+    launchRgbToGrayscale(d_input, d_gray, width, height, channels);
+    CUDA_CHECK(cudaEventRecord(stop));
+    CUDA_CHECK(cudaEventSynchronize(stop));
+    CUDA_CHECK(cudaEventElapsedTime(&gpuTimeMs, start, stop));
+    CUDA_CHECK(cudaMemcpy(gpuGray.data, d_gray, graySize, cudaMemcpyDeviceToHost));
     logger.addRecord("Grayscale", width, height, cpuMs, gpuTimeMs);
 
     // --- 2. Gaussian Blur ---
-    measureCpu([&]() { CpuImageProcessor::gaussianBlur(cpuGray, cpuBlur); }, cpuMs); // run on gray for simplicity
-    cudaEventRecord(start);
-    launchGaussianBlur(d_output1, d_output1, width, height); // in-place or separate, using d_output1 as input for demo
-    cudaEventRecord(stop);
-    cudaEventSynchronize(stop);
-    cudaEventElapsedTime(&gpuTimeMs, start, stop);
-    cudaMemcpy(gpuBlur.data, d_output1, width * height, cudaMemcpyDeviceToHost);
+    measureCpu([&]() { CpuImageProcessor::gaussianBlur(cpuGray, cpuBlur); }, cpuMs);
+    CUDA_CHECK(cudaEventRecord(start));
+    launchGaussianBlur(d_gray, d_grayOut, width, height);
+    CUDA_CHECK(cudaEventRecord(stop));
+    CUDA_CHECK(cudaEventSynchronize(stop));
+    CUDA_CHECK(cudaEventElapsedTime(&gpuTimeMs, start, stop));
+    CUDA_CHECK(cudaMemcpy(gpuBlur.data, d_grayOut, graySize, cudaMemcpyDeviceToHost));
     logger.addRecord("Gaussian_Blur", width, height, cpuMs, gpuTimeMs);
 
     // --- 3. Sobel Edge Detection ---
     measureCpu([&]() { CpuImageProcessor::edgeDetectionSobel(cpuGray, cpuSobel); }, cpuMs);
-    // Reload gray into d_output1 for sobel input
-    cudaMemcpy(d_output1, gpuGray.data, width*height, cudaMemcpyHostToDevice);
-    unsigned char* d_sobelOut; cudaMalloc(&d_sobelOut, width * height);
-    cudaEventRecord(start);
-    launchSobelEdgeDetection(d_output1, d_sobelOut, width, height);
-    cudaEventRecord(stop);
-    cudaEventSynchronize(stop);
-    cudaEventElapsedTime(&gpuTimeMs, start, stop);
-    cudaMemcpy(gpuSobel.data, d_sobelOut, width * height, cudaMemcpyDeviceToHost);
-    cudaFree(d_sobelOut);
+    CUDA_CHECK(cudaEventRecord(start));
+    launchSobelEdgeDetection(d_gray, d_grayOut, width, height);
+    CUDA_CHECK(cudaEventRecord(stop));
+    CUDA_CHECK(cudaEventSynchronize(stop));
+    CUDA_CHECK(cudaEventElapsedTime(&gpuTimeMs, start, stop));
+    CUDA_CHECK(cudaMemcpy(gpuSobel.data, d_grayOut, graySize, cudaMemcpyDeviceToHost));
     logger.addRecord("Sobel_Edge", width, height, cpuMs, gpuTimeMs);
 
     // --- 4. Sharpen ---
     measureCpu([&]() { CpuImageProcessor::sharpen(inputImage, cpuSharpen); }, cpuMs);
-    cudaEventRecord(start);
+    CUDA_CHECK(cudaEventRecord(start));
     launchSharpen(d_input, d_output3, width, height, channels);
-    cudaEventRecord(stop);
-    cudaEventSynchronize(stop);
-    cudaEventElapsedTime(&gpuTimeMs, start, stop);
-    cudaMemcpy(gpuSharpen.data, d_output3, imgSize, cudaMemcpyDeviceToHost);
+    CUDA_CHECK(cudaEventRecord(stop));
+    CUDA_CHECK(cudaEventSynchronize(stop));
+    CUDA_CHECK(cudaEventElapsedTime(&gpuTimeMs, start, stop));
+    CUDA_CHECK(cudaMemcpy(gpuSharpen.data, d_output3, imgSize, cudaMemcpyDeviceToHost));
     logger.addRecord("Sharpen", width, height, cpuMs, gpuTimeMs);
 
     // --- 5. Image Negative ---
     measureCpu([&]() { CpuImageProcessor::imageNegative(inputImage, cpuNegative); }, cpuMs);
-    cudaEventRecord(start);
+    CUDA_CHECK(cudaEventRecord(start));
     launchImageNegative(d_input, d_output3, width, height, channels);
-    cudaEventRecord(stop);
-    cudaEventSynchronize(stop);
-    cudaEventElapsedTime(&gpuTimeMs, start, stop);
-    cudaMemcpy(gpuNegative.data, d_output3, imgSize, cudaMemcpyDeviceToHost);
+    CUDA_CHECK(cudaEventRecord(stop));
+    CUDA_CHECK(cudaEventSynchronize(stop));
+    CUDA_CHECK(cudaEventElapsedTime(&gpuTimeMs, start, stop));
+    CUDA_CHECK(cudaMemcpy(gpuNegative.data, d_output3, imgSize, cudaMemcpyDeviceToHost));
     logger.addRecord("Image_Negative", width, height, cpuMs, gpuTimeMs);
 
     // --- 6. Contrast Enhancement ---
     measureCpu([&]() { CpuImageProcessor::contrastEnhancement(inputImage, cpuContrast, 1.5f, 20); }, cpuMs);
-    cudaEventRecord(start);
+    CUDA_CHECK(cudaEventRecord(start));
     launchContrastEnhancement(d_input, d_output3, width, height, channels, 1.5f, 20);
-    cudaEventRecord(stop);
-    cudaEventSynchronize(stop);
-    cudaEventElapsedTime(&gpuTimeMs, start, stop);
-    cudaMemcpy(gpuContrast.data, d_output3, imgSize, cudaMemcpyDeviceToHost);
+    CUDA_CHECK(cudaEventRecord(stop));
+    CUDA_CHECK(cudaEventSynchronize(stop));
+    CUDA_CHECK(cudaEventElapsedTime(&gpuTimeMs, start, stop));
+    CUDA_CHECK(cudaMemcpy(gpuContrast.data, d_output3, imgSize, cudaMemcpyDeviceToHost));
     logger.addRecord("Contrast_Enhance", width, height, cpuMs, gpuTimeMs);
 
     // --- 7. Pencil Sketch Pipeline ---
     measureCpu([&]() { CpuImageProcessor::createPencilSketch(inputImage, cpuSketch); }, cpuMs);
-    cudaEventRecord(start);
-    launchPencilSketch(d_input, d_output1, width, height, channels);
-    cudaEventRecord(stop);
-    cudaEventSynchronize(stop);
-    cudaEventElapsedTime(&gpuTimeMs, start, stop);
-    cudaMemcpy(gpuSketch.data, d_output1, width * height, cudaMemcpyDeviceToHost);
+    CUDA_CHECK(cudaEventRecord(start));
+    launchPencilSketch(d_input, d_grayOut, width, height, channels);
+    CUDA_CHECK(cudaEventRecord(stop));
+    CUDA_CHECK(cudaEventSynchronize(stop));
+    CUDA_CHECK(cudaEventElapsedTime(&gpuTimeMs, start, stop));
+    CUDA_CHECK(cudaMemcpy(gpuSketch.data, d_grayOut, graySize, cudaMemcpyDeviceToHost));
     logger.addRecord("Pencil_Sketch", width, height, cpuMs, gpuTimeMs);
 
     // Save Output Images
     cv::imwrite("output/cpu_sketch.jpg", cpuSketch);
     cv::imwrite("output/gpu_sketch.jpg", gpuSketch);
+    cv::imwrite("output/gpu_blur.jpg", gpuBlur);
     cv::imwrite("output/gpu_sharpen.jpg", gpuSharpen);
+    cv::imwrite("output/gpu_negative.jpg", gpuNegative);
+    cv::imwrite("output/gpu_contrast.jpg", gpuContrast);
     cv::imwrite("output/gpu_edges.jpg", gpuSobel);
     std::cout << "Images saved to output/ directory." << std::endl;
 
     // Cleanup
-    cudaFree(d_input);
-    cudaFree(d_output1);
-    cudaFree(d_output3);
-    cudaFreeHost(h_inputPinned);
-    cudaEventDestroy(start);
-    cudaEventDestroy(stop);
+    CUDA_CHECK(cudaFree(d_input));
+    CUDA_CHECK(cudaFree(d_gray));
+    CUDA_CHECK(cudaFree(d_grayOut));
+    CUDA_CHECK(cudaFree(d_output3));
+    CUDA_CHECK(cudaFreeHost(h_inputPinned));
+    CUDA_CHECK(cudaEventDestroy(start));
+    CUDA_CHECK(cudaEventDestroy(stop));
 
     // Log & Save
     logger.printSummary();
