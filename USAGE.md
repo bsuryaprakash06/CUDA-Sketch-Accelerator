@@ -1,43 +1,55 @@
 # Usage Instructions
 
-Once you have successfully built the project, you can run the executable to process an image and compare CPU vs GPU performance.
+Run the compiled executable from the repository root so `output/` and `results/` artifacts are written to the top-level directories.
 
-## Running the Executable
+## Generating a Test Image
 
-The program requires the path to an input image.
+If you do not already have a test image, synthesize a 1920x1080 sample image with geometric edges and smooth gradients:
+
+```bash
+python scripts/generate_sample_image.py --output images/sample.jpg
+```
+
+## Running the Benchmark Executable
 
 ### Syntax
 ```bash
-./CudaImageEnhancement <path_to_input_image>
+./build/CudaImageEnhancement <path_to_input_image>
 ```
 
-### Example
-From the `build` directory (or `build/Release` on Windows):
-```bash
-./CudaImageEnhancement ../images/sample1.jpg
+On Windows:
+```powershell
+.\build\Release\CudaImageEnhancement.exe images\sample.jpg
 ```
 
-### What Happens When You Run It?
-1. The program loads the image into memory using OpenCV.
-2. It allocates memory on the GPU, using **pinned memory** for optimized transfer speeds.
-3. It runs a series of image processing filters (Grayscale, Blur, Sobel, Sharpen, Negative, Contrast) first on the **CPU**, then on the **GPU**.
-4. It executes the **Pencil Sketch pipeline** on both CPU and GPU.
-5. All processed images are saved to the `output/` directory in the root of the project.
-6. Execution times are measured and displayed in the console.
-7. A file named `performance_metrics.csv` is generated in the `results/` directory, detailing the execution times and calculated speedups.
+### Execution Flow
+1. Loads the input image via OpenCV and ensures `output/` and `results/` directories exist.
+2. Allocates page-locked host memory (`cudaMallocHost`) and device buffers (`cudaMalloc`) for optimized Host-to-Device transfer.
+3. Benchmarks each filter sequentially on the **CPU** (OpenCV) and **GPU** (custom CUDA kernels timed with `cudaEvent`):
+   - RGB to Grayscale
+   - Gaussian Blur (5x5 constant-memory kernel)
+   - Sobel Edge Detection
+   - Sharpening (3x3 convolution)
+   - Image Negative
+   - Contrast Enhancement
+   - Multi-Stage Pencil Sketch Pipeline (Grayscale -> Negative -> Blur -> Color Dodge Blend)
+4. Saves processed images (`cpu_sketch.jpg`, `gpu_sketch.jpg`, `gpu_blur.jpg`, `gpu_sharpen.jpg`, `gpu_negative.jpg`, `gpu_contrast.jpg`, `gpu_edges.jpg`) into `output/`.
+5. Prints a summary table and exports timing/speedup telemetry to `results/performance_metrics.csv`.
 
 ## Generating Performance Graphs
 
-If you have Python installed, you can generate visual graphs comparing CPU and GPU performance based on the CSV data.
+After running the benchmark executable:
 
-1. Install dependencies:
-   ```bash
-   pip install matplotlib pandas
-   ```
+```bash
+python scripts/plot_performance.py --csv results/performance_metrics.csv --output-dir results
+```
 
-2. Run the script from the root directory:
-   ```bash
-   python scripts/plot_performance.py
-   ```
+This generates two comparison charts in `results/`:
+- `execution_time_comparison.png`: Grouped bar chart comparing CPU vs GPU execution latency (ms).
+- `speedup_factor.png`: Speedup factor (`CPU_Time / GPU_Time`) relative to the `1x` CPU baseline.
 
-This will read `results/performance_metrics.csv` and generate bar charts (saved as PNGs in the `results/` folder) showing the execution time differences and speedup factors for each operation.
+## Running Python Tests
+
+```bash
+pytest
+```
